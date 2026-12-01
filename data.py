@@ -579,6 +579,244 @@ def is_schedule_conflict(schedule1, schedule2):
     return any((WEEKDAYS.index(day) - first.weekday()) % 7 <= days for day in common)
 
 
+# ===== 2차: 시간 겹침 판단 (5번 담당, 설계 문서 3.2절) =====
+# 다른 담당자는 아래 함수를 불러 쓰기만 하고 같은 규칙을 다시 만들지 않는다.
+# 함수 이름·매개변수·반환형은 설계 문서 3.2.2절의 "최종 확정 API" 그대로다.
+
+
+# -- 2차 도우미 (설계 문서 2.2~2.4절). 형식 검사를 이미 통과한 값만 받는다. --
+
+def parse_periods(text):
+    """휴강교시 문자열 "3 4" → [3, 4]"""
+    return [int(period) for period in text.split(" ")]
+
+
+def format_periods(periods):
+    """교시 정수 리스트 → 작은 교시부터 공백 하나로 이은 문자열"""
+    return " ".join(str(period) for period in sorted(periods))
+
+
+def parse_students(text):
+    """참여학생목록 "S0001 S0002" → ["S0001", "S0002"]"""
+    return text.split(" ")
+
+
+def format_students(student_ids):
+    """학생 ID 리스트 → 오름차순으로 정렬해 공백 하나로 이은 문자열"""
+    return " ".join(sorted(student_ids))
+
+
+def parse_room_assignment(text):
+    """강의실배정 "월:3=R0001;월:4=R0002" → {("월", 3): "R0001", ("월", 4): "R0002"}"""
+    assignment = {}
+    for item in text.split(";"):
+        slot, room_id = item.split("=")
+        weekday, period = slot.split(":")
+        assignment[(weekday, int(period))] = room_id
+    return assignment
+
+
+def format_room_assignment(assignment):
+    """{(요일, 교시): 강의실ID} → 요일은 월~일, 같은 요일은 교시 오름차순으로 ";" 연결"""
+    slots = sorted(assignment, key=lambda slot: (WEEKDAYS.index(slot[0]), slot[1]))
+    return ";".join(f"{weekday}:{period}={assignment[(weekday, period)]}" for weekday, period in slots)
+
+
+def room_assignment_lines(class_):
+    """반 상세 화면용 강의실 배정 줄 목록(설계 문서 8.3.1). 요일 월~일, 같은 요일은 교시 오름차순.
+    예: ["월요일 3교시: R0001", "월요일 4교시: R0001"]. 강의실 이름은 넣지 않는다.
+    학생 반 상세(enrollment.py)와 원장 반 상세(admin.py)가 같이 쓴다."""
+    text = class_.get("강의실배정", EMPTY)
+    if not text or text == EMPTY:
+        return []
+    assignment = parse_room_assignment(text)
+    slots = sorted(assignment, key=lambda slot: (WEEKDAYS.index(slot[0]), slot[1]))
+    return [f"{weekday}요일 {period}교시: {assignment[(weekday, period)]}" for weekday, period in slots]
+
+
+def _room_of(class_, weekday, period):
+    """정규 수업의 해당 요일·교시 강의실 ID. 1차 형식 반(강의실배정 없음)은 None."""
+    text = class_.get("강의실배정")
+    if not text or text == EMPTY:
+        return None
+    return parse_room_assignment(text).get((weekday, period))
+
+
+def _saved_records(name):
+    """read_cancellations() / read_makeups() 결과. 1번이 아직 추가하기 전이면 빈 목록."""
+    reader = globals().get(name)
+    return reader() if reader else []
+
+
+# -- 공통 판단 함수 --
+
+def regular_classes_overlap(class_a, class_b):
+    """두 반의 정규 수업 기간·요일·교시 교집합이 모두 있는지 검사한다(3.2.3).
+    강사·학생·강의실이 같은지는 판단하지 않는다."""
+    return is_schedule_conflict(class_a, class_b)
+
+
+def get_class_sessions_on(class_record, date_text, cancellations=None):
+    """그 날짜에 실제로 진행되는 정규 교시 목록(3.2.4 1~2).
+    폐강된 반은 열리지 않으므로 [], 유효한 휴강 교시는 제외한다.
+    cancellations를 생략하면 저장된 휴강 전체를 쓴다."""
+    if class_record["반상태"] == "폐강":
+        return []
+    if not class_record["시작날짜"] <= date_text <= class_record["종료날짜"]:
+        return []
+    weekday = WEEKDAYS[datetime.date.fromisoformat(date_text).weekday()]
+    if weekday not in class_record["요일목록"].split(" "):
+        return []
+    if cancellations is None:
+        cancellations = _saved_records("read_cancellations")
+    cancelled = set()
+    for cancellation in cancellations:
+        if cancellation["반ID"] == class_record["반ID"] and cancellation["휴강날짜"] == date_text:
+            cancelled.update(parse_periods(cancellation["휴강교시"]))
+    start, end = int(class_record["시작교시"]), int(class_record["종료교시"])
+    return [period for period in range(start, end + 1) if period not in cancelled]
+
+
+def _load_schedule_tables():
+    """시간 겹침 판단에 쓰는 파일을 한 번에 읽는다."""
+    return {
+        "classes": {c["반ID"]: c for c in read_classes()},
+        "enrollments": read_enrollments(),
+        "cancellations": _saved_records("read_cancellations"),
+        "makeups": _saved_records("read_makeups"),
+    }
+
+
+def _makeup_class(makeup, tables, pending_cancellation):
+    """보강이 속한 반 레코드(3.2.4 6). 저장 전 보강은 pending_cancellation의 반ID로 찾는다."""
+    if makeup["휴강ID"] is None:
+        if pending_cancellation is None or not pending_cancellation.get("반ID"):
+            raise ValueError("저장 전 보강에는 pending_cancellation(반ID 포함)이 필요합니다.")
+        class_id = pending_cancellation["반ID"]
+    else:
+        cancellation = next((c for c in tables["cancellations"]
+                             if c["휴강ID"] == makeup["휴강ID"]), None)
+        if cancellation is None:
+            raise ValueError(f"보강 {makeup['보강ID']}의 휴강 {makeup['휴강ID']}을 찾을 수 없습니다.")
+        class_id = cancellation["반ID"]
+    class_ = tables["classes"].get(class_id)
+    if class_ is None:
+        raise ValueError(f"반 {class_id}을 찾을 수 없습니다.")
+    return class_
+
+
+def _find_conflicts(tables, person_type, person_id, room_id, date_text, periods,
+                    pending_makeups, pending_cancellation, exclude):
+    """find_schedule_conflicts의 본체. 파일은 tables로 받아 반복 호출에서도 한 번만 읽는다."""
+    if person_type not in (None, "student", "teacher"):
+        raise ValueError("person_type은 'student', 'teacher', None 중 하나입니다.")
+    if (person_type is None) != (person_id is None):
+        raise ValueError("person_type과 person_id는 함께 넣거나 함께 비웁니다.")
+    if isinstance(periods, int):
+        periods = [periods]
+    periods = set(periods or [])
+    pending_makeups = pending_makeups or []
+    weekday = WEEKDAYS[datetime.date.fromisoformat(date_text).weekday()]
+
+    # 3.2.4 2~3: 저장된 휴강 + 이번에 신청 중인 휴강은 정규 수업에서 뺀다.
+    cancellations = list(tables["cancellations"])
+    if pending_cancellation is not None:
+        cancellations.append(pending_cancellation)
+
+    def student_takes(class_id):
+        return any(e["학생ID"] == person_id and e["반ID"] == class_id and e["등록상태"] == "수강중"
+                   for e in tables["enrollments"])
+
+    found = []
+
+    def add(kind, class_id, source_id, period, reason):
+        found.append({"kind": kind, "class_id": class_id, "source_id": source_id,
+                      "date": date_text, "period": period, "reason": reason})
+
+    # 정규 수업 (3.2.4 1~3, 7)
+    for class_ in tables["classes"].values():
+        for period in get_class_sessions_on(class_, date_text, cancellations):
+            if period not in periods:
+                continue
+            if exclude == ("regular", class_["반ID"], date_text, period):
+                continue
+            if person_type == "teacher" and class_["강사ID"] == person_id:
+                add("regular", class_["반ID"], class_["반ID"], period, "teacher")
+            if person_type == "student" and student_takes(class_["반ID"]):
+                add("regular", class_["반ID"], class_["반ID"], period, "student")
+            if room_id is not None and _room_of(class_, weekday, period) == room_id:
+                add("regular", class_["반ID"], class_["반ID"], period, "room")
+
+    # 저장된 보강 + 저장 전 보강 (3.2.4 4~9). ID가 None이어도 빠뜨리지 않는다.
+    for makeup in list(tables["makeups"]) + list(pending_makeups):
+        period = int(makeup["보강교시"])
+        if makeup["보강날짜"] != date_text or period not in periods:
+            continue
+        if makeup["보강ID"] is not None and exclude == ("makeup", makeup["보강ID"]):
+            continue
+        class_ = _makeup_class(makeup, tables, pending_cancellation)
+        if class_["반상태"] == "폐강":      # 폐강된 반의 보강은 열리지 않는다(8.5.2)
+            continue
+        if person_type == "teacher" and class_["강사ID"] == person_id:
+            add("makeup", class_["반ID"], makeup["보강ID"], period, "teacher")
+        if person_type == "student" and person_id in parse_students(makeup["참여학생목록"]):
+            add("makeup", class_["반ID"], makeup["보강ID"], period, "student")
+        if room_id is not None and makeup["강의실ID"] == room_id:
+            add("makeup", class_["반ID"], makeup["보강ID"], period, "room")
+
+    return sorted(found, key=lambda c: (c["date"], c["period"], c["kind"], c["class_id"], c["reason"]))
+
+
+def find_schedule_conflicts(person_type=None, person_id=None, room_id=None, date_text=None,
+                            periods=None, pending_makeups=None, pending_cancellation=None,
+                            exclude=None):
+    """단발성 날짜·교시에 정규 수업과 보강 중 충돌하는 모든 일정을 찾는다(3.2.2).
+    충돌이 없으면 [].  각 항목: {"kind", "class_id", "source_id", "date", "period", "reason"}
+    exclude 예: ("regular", "C0001", "2026-12-23", 5) 또는 ("makeup", "M0001")"""
+    return _find_conflicts(_load_schedule_tables(), person_type, person_id, room_id, date_text,
+                           periods, pending_makeups, pending_cancellation, exclude)
+
+
+def has_schedule_conflict(**kwargs):
+    """find_schedule_conflicts와 같은 키워드 인자. 충돌 존재 여부만 반환한다."""
+    return len(find_schedule_conflicts(**kwargs)) > 0
+
+
+def class_conflicts_with_student(class_record, student_id, pending_makeups=None):
+    """수강 신청 후보 반이 학생의 기존 수업·보강과 충돌하는지 판단한다(3.2.5)."""
+    return first_student_conflict(class_record, student_id, pending_makeups) is not None
+
+
+def first_student_conflict(class_record, student_id, pending_makeups=None):
+    """class_conflicts_with_student와 같은 판단을 하되, 처음 찾은 충돌 내역(dict)을 돌려준다.
+    충돌이 없으면 None. 기획서 6.4.4 8번 메시지에 충돌한 반 ID·이름을 적기 위해 쓴다.
+    후보 반의 정규 수업이 실제로 열리는 날짜를 하나씩 돌며 비교하고,
+    후보 반의 기존 보강은 참여학생목록에 이 학생이 이미 있을 때만 비교한다."""
+    tables = _load_schedule_tables()
+    day = datetime.date.fromisoformat(class_record["시작날짜"])
+    last = datetime.date.fromisoformat(class_record["종료날짜"])
+    while day <= last:
+        date_text = day.isoformat()
+        sessions = get_class_sessions_on(class_record, date_text, tables["cancellations"])
+        if sessions:
+            found = _find_conflicts(tables, "student", student_id, None, date_text, sessions,
+                                    pending_makeups, None, None)
+            if found:
+                return found[0]
+        day += datetime.timedelta(days=1)
+    for makeup in tables["makeups"]:
+        if student_id not in parse_students(makeup["참여학생목록"]):
+            continue
+        if _makeup_class(makeup, tables, None)["반ID"] != class_record["반ID"]:
+            continue
+        found = _find_conflicts(tables, "student", student_id, None, makeup["보강날짜"],
+                                [int(makeup["보강교시"])], pending_makeups, None,
+                                ("makeup", makeup["보강ID"]))
+        if found:
+            return found[0]
+    return None
+
+
 def display_class_status(class_):
     """가상 현재 날짜를 기준으로 반의 표시 상태를 반환한다."""
     if class_["반상태"] == "폐강":

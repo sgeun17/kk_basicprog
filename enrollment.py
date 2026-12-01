@@ -134,6 +134,7 @@ def show_class_detail(user):
     print(f"현재 수강 인원: {current_count}")
     print(f"정원: {class_info['정원']}")
     print(f"상태: {class_info['반상태']}")
+    _print_room_assignment(class_info)
     print()
 
     # 기획서에 명시된 이전 메뉴 선택
@@ -213,40 +214,9 @@ def list_open_classes(user):
         if current_count >= int(c["정원"]):
             continue
 
-        # 기존 수강 반과 시간표 충돌 확인
-        has_conflict = False
-
-        for e in enrollments:
-            if (
-                e["학생ID"] != student["학생ID"]
-                or e["등록상태"] != "수강중"
-            ):
-                continue
-
-            other_class = next(
-                (other for other in classes
-                 if other["반ID"] == e["반ID"]),
-                None
-            )
-
-            if other_class is None:
-                print(f"[{errors.E_REF_MISSING}] 기존 수강 반을 찾을 수 없습니다.")
-                return
-
-            if other_class["반상태"] != "개설":
-                continue
-
-            conflict = data.is_schedule_conflict(c, other_class)
-
-            if conflict is None:
-                print("시간표 충돌 검사 기능이 아직 구현되지 않았습니다.")
-                return
-
-            if conflict:
-                has_conflict = True
-                break
-
-        if has_conflict:
+        # 기존 수강 반 정규 수업 + 참여 예정 보강과의 일정 충돌 확인 (설계 문서 8.1, 3.2.5)
+        # 날짜별 휴강, 폐강된 반, 남의 보강 제외는 공통 함수가 처리한다.
+        if data.class_conflicts_with_student(c, student["학생ID"]):
             continue
 
         # 모든 조건을 통과한 반만 목록에 추가
@@ -310,6 +280,8 @@ def list_open_classes(user):
         print(f"현재 수강 인원: {data.count_enrolled(class_id)}")
         print(f"정원: {selected['정원']}")
         print(f"상태: {data.display_class_status(selected)}")
+        _print_room_assignment(selected)
+        print()
         ui.wait_for_back()
         return
 
@@ -325,6 +297,13 @@ def enroll_class(user):
             break
     if student is None:
         print(f"[{errors.E_REF_MISSING}] 학생 정보를 찾을 수 없습니다.")
+        return
+
+    # 0. 반 ID를 묻기 전에 수강 등록 ID를 발급할 수 있는지 확인 (설계 문서 8.2 1번, 4.12)
+    # can_issue_id는 1번 담당 함수. 아직 없으면 이 검사만 건너뛴다(통합 때 확인).
+    can_issue_id = getattr(data, "can_issue_id", None)
+    if can_issue_id is not None and not can_issue_id(data.ID_ENROLLMENT, 1):
+        print(f"[{errors.E_SAVE}] {data.ENROLLMENTS.name}: ID 번호가 9999에 도달하여 등록할 수 없습니다.")
         return
 
     while True:
@@ -363,22 +342,11 @@ def enroll_class(user):
             print(f"[{errors.E_CLASS_FULL}] 해당 반의 정원이 가득 찼습니다. 수강 신청할 수 없습니다.")
             continue
 
-        conflict_class = None
-        for e in my_enrollments:
-            other_class = next((c for c in classes if c["반ID"] == e["반ID"]), None)
-            if other_class is None:
-                print(f"[{errors.E_REF_MISSING}] 기존 수강 반을 찾을 수 없습니다.")
-                return
-            if other_class["반상태"] != "개설":
-                continue
-            conflict = data.is_schedule_conflict(class_info, other_class)
-            if conflict is None:
-                print("시간표 충돌 검사 기능이 아직 구현되지 않았습니다.")
-                return
-            if conflict:
-                conflict_class = other_class
-                break
-        if conflict_class is not None:
+        # 8. 정규 수업 + 참여 예정 보강과의 일정 충돌 (설계 문서 8.2 4~5번, 3.2.5)
+        # 정규 수업과 겹치든 보강과 겹치든 같은 E_STUDENT_CONFLICT를 쓴다.
+        conflict = data.first_student_conflict(class_info, student["학생ID"])
+        if conflict is not None:
+            conflict_class = next(c for c in classes if c["반ID"] == conflict["class_id"])
             print(f"[{errors.E_STUDENT_CONFLICT}] 기존 수강 반 {conflict_class['반ID']}({conflict_class['반이름']})과 수업 시간이 겹칩니다.")
             continue
 
@@ -682,17 +650,25 @@ def show_teacher_schedule(user):
         if (class_["강사ID"] == teacher["강사ID"]
                 and class_["반상태"] == "개설"
                 and class_["시작날짜"] <= today <= class_["종료날짜"]):
+            rooms = (data.parse_room_assignment(class_["강의실배정"])
+                     if class_.get("강의실배정", data.EMPTY) != data.EMPTY else {})
+            # 2차: 요일·교시마다 강의실이 다를 수 있어 교시별로 한 줄씩 (기획서 6.5.3, 설계 문서 8.3.3)
             for weekday in class_["요일목록"].split():
-                rows.append((data.WEEKDAYS.index(weekday),
-                             int(class_["시작교시"]), class_["반ID"], class_))
+                for period in range(int(class_["시작교시"]), int(class_["종료교시"]) + 1):
+                    room_id = rooms.get((weekday, period), data.EMPTY)
+                    rows.append((data.WEEKDAYS.index(weekday), period, class_["반ID"], class_, room_id))
 
+    # 보강 일정 행은 넣지 않는다 (설계 문서 8.3.3).
     print()
-    print("===== 강사 메뉴 > 수업 일정 조회 =====")
+    print(f"===== 강사 메뉴 ({teacher['이름']}님) > 수업 일정 조회 =====")
     if not rows:
         print("현재 진행 중인 담당 수업이 없습니다.")
-    for weekday, period, class_id, class_ in sorted(rows, key=lambda row: row[:3]):
-        print(f"{data.WEEKDAYS[weekday]} | {period}~{class_['종료교시']}교시 | "
-              f"{class_id} | {class_['반이름']} | {subjects[class_['과목ID']]}")
+    else:
+        print("요일 | 교시 | 반 ID | 반 이름 | 과목명 | 강의실")
+        print("-" * 48)
+    for weekday, period, class_id, class_, room_id in sorted(rows, key=lambda row: row[:3]):
+        print(f"{data.WEEKDAYS[weekday]} | {period}교시 | {class_id} | "
+              f"{class_['반이름']} | {subjects[class_['과목ID']]} | {room_id}")
     ui.wait_for_back()
 
 
@@ -918,9 +894,31 @@ def class_detail(class_):
 
 
 def enrollment_status(enrollment, class_):
+    """화면 표시용 등록 상태 (설계 문서 8.4). 파일의 등록상태는 바꾸지 않는다.
+    종강 후 폐강된 반도 종료 날짜가 지났으면 "수강 완료"로 보여 준다."""
     if enrollment["등록상태"] == "취소":
         return "취소"
-    return "수강 완료" if data.display_class_status(class_) == "종료" else "수강중"
+    return "수강 완료" if _is_class_finished(class_) else "수강중"
+
+
+def _is_class_finished(class_):
+    """종료 날짜 < 가상 현재 날짜이면 True (설계 문서 5.6.6, 8.4). 같은 날은 종강 아님.
+    data.is_class_finished는 2번 담당 함수. 아직 없으면 같은 기준으로 직접 비교한다."""
+    finished = getattr(data, "is_class_finished", None)
+    if finished is not None:
+        return finished(class_, data.now())
+    return class_["종료날짜"] < data.now()[:10]
+
+
+def _print_room_assignment(class_):
+    """반 상세 아래 강의실 배정 영역 (기획서 6.4.3, 설계 문서 8.3.2). 강의실 ID만 출력."""
+    lines = data.room_assignment_lines(class_)
+    if not lines:
+        return
+    print()
+    print("강의실 배정:")
+    for line in lines:
+        print(f"  {line}")
 
 
 def print_enrollments(rows):
