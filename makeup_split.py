@@ -124,3 +124,61 @@ def validate_makeup_group(
         current_day += datetime.timedelta(days=1)
 
     return None
+
+
+def input_split_makeups(
+    cancellation, period, students, pending, previous, remaining, *,
+    data, ui, can_issue, input_slot, retry,
+):
+    print("===== 보강 쪼개기 입력 =====")
+    print(f"반 ID: {cancellation['반ID']}")
+    print(f"휴강 날짜: {cancellation['휴강날짜']}")
+    print(f"휴강 교시: {period}교시")
+
+    print("보강 대상 수강생")
+    names = {student["학생ID"]: student["이름"] for student in data.read_students()}
+    for student_id in students:
+        print(f"{student_id} {names[student_id]}")
+
+    if len(students) == 1:
+        print("수강생이 1명이면 분할 보강을 할 수 없습니다.")
+        return []
+
+    while True:
+        value = ui.ask_required("보강 차수 개수를 입력하세요")
+        if (
+            value.isascii()
+            and value.isdecimal()
+            and not value.startswith("0")
+            and len(value) <= len(str(len(students)))
+            and 2 <= int(value) <= len(students)
+        ):
+            count = int(value)
+            break
+        print(f"[E_FILE_FORMAT] 차수 개수는 2 이상 {len(students)} 이하여야 합니다.")
+
+    if not can_issue(data.ID_MAKEUP, len(pending) + count + remaining, data.MAKEUPS):
+        return None
+
+    while True:
+        group = []
+        for turn in range(1, count + 1):
+            record = {
+                "보강ID": None,
+                "휴강ID": None,
+                "휴강교시": str(period),
+                "차수": str(turn),
+            }
+            print(f"[{turn}차 보강]")
+            if not input_slot(
+                cancellation, record, pending + group,
+                previous if turn == 1 else None, True,
+            ):
+                return []
+            group.append(record)
+
+        issue = data.validate_makeup_group(cancellation, group, previous)
+        if issue is None:
+            return group
+        if retry(issue) != "group":
+            return []
