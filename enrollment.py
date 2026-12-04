@@ -16,7 +16,7 @@ admin.py 를 import 하면 둘이 서로 기대게 되어 구조를 설명하기
 import data
 import errors
 import ui
-
+import makeup_split
 
 # ---- 6.4 학생 메뉴 ----
 # 6.4.1
@@ -1156,58 +1156,44 @@ def register_cancellation(user):
             if choice not in ("1", "2"):
                 print(f"[E_MENU_CHOICE] {errors.ERROR_MESSAGES[errors.E_MENU_CHOICE]}")
                 continue
-            split = choice == "2"
+                       split = choice == "2"
             students = data.enrolled_student_ids(cls["반ID"])
+
             if split:
-                print("===== 보강 쪼개기 입력 =====")
-                print(f"반 ID: {cls['반ID']}")
+                group = makeup_split.input_split_makeups(
+                    cancellation, period, students, pending, previous,
+                    len(periods) - index - 1,
+                    data=data,
+                    ui=ui,
+                    can_issue=_can_issue,
+                    input_slot=_input_makeup_slot,
+                    retry=_retry,
+                )
+                if group is None:
+                    return
+                if not group:
+                    continue
             else:
                 print("===== 보강 일정 입력 =====")
                 print(f"대상 반: {cls['반ID']} ({subjects[cls['과목ID']]} {cls['반이름']})")
-            print(f"휴강 날짜: {day}")
-            print(f"휴강 교시: {period}교시")
-            count = 1
-            if split:
-                print("보강 대상 수강생")
-                names = {s["학생ID"]: s["이름"] for s in data.read_students()}
-                for student in students:
-                    print(f"{student} {names[student]}")
-                if len(students) == 1:
-                    print("수강생이 1명이면 분할 보강을 할 수 없습니다.")
-                    continue
-                while True:
-                    value = ui.ask_required("보강 차수 개수를 입력하세요")
-                    if (value.isascii() and value.isdecimal() and not value.startswith("0")
-                            and len(value) <= len(str(len(students))) and 2 <= int(value) <= len(students)):
-                        count = int(value)
-                        break
-                    print(f"[E_FILE_FORMAT] 차수 개수는 2 이상 {len(students)} 이하여야 합니다.")
-                remaining = len(periods) - index - 1
-                if not _can_issue(data.ID_MAKEUP, len(pending) + count + remaining, data.MAKEUPS):
-                    return
+                print(f"휴강 날짜: {day}")
+                print(f"휴강 교시: {period}교시")
 
-            group = []
-            while len(group) < count:
-                turn = len(group) + 1
-                record = {"보강ID": None, "휴강ID": None, "휴강교시": str(period), "차수": str(turn)}
-                if split:
-                    print(f"[{turn}차 보강]")
-                else:
-                    record["참여학생목록"] = data.format_students(students)
-                if not _input_makeup_slot(cancellation, record, pending + group,
-                                          previous if turn == 1 else None, split):
-                    group.clear()
-                    break
-                group.append(record)
-                if len(group) == count:
-                    issue = data.validate_makeup_group(cancellation, group, previous)
-                    if issue:
-                        field = _retry(issue)
-                        group.clear()
-                        if not split or field != "group":
-                            break
-            if not group:
-                continue
+                record = {
+                    "보강ID": None,
+                    "휴강ID": None,
+                    "휴강교시": str(period),
+                    "차수": "1",
+                    "참여학생목록": data.format_students(students),
+                }
+                if not _input_makeup_slot(cancellation, record, pending, previous, False):
+                    continue
+
+                group = [record]
+                issue = data.validate_makeup_group(cancellation, group, previous)
+                if issue:
+                    _retry(issue)
+                    continue
             pending.extend(group)
             previous = group
             if not split:
