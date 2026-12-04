@@ -1156,7 +1156,7 @@ def register_cancellation(user):
             if choice not in ("1", "2"):
                 print(f"[E_MENU_CHOICE] {errors.ERROR_MESSAGES[errors.E_MENU_CHOICE]}")
                 continue
-                       split = choice == "2"
+            split = choice == "2"
             students = data.enrolled_student_ids(cls["반ID"])
 
             if split:
