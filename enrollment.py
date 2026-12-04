@@ -954,3 +954,265 @@ def ask_record(label, rows, field):
 
 def _print_error(code, message=None):
     print(f"[{code}] {message or errors.ERROR_MESSAGES[code]}")
+
+
+def _retry(issue):
+    code, message, field = issue
+    print(f"[{code}] {message}")
+    return field
+
+
+def _can_issue(prefix, count, path):
+    if data.can_issue_id(prefix, count):
+        return True
+    print(f"[E_SAVE] {path.name}: ID 번호가 9999에 도달하여 등록할 수 없습니다.")
+    return False
+
+
+def _input_cancellation(teacher_id):
+    record = {"휴강ID": None}
+    field = "class"
+    while True:
+        if field == "class":
+            record["반ID"] = input("휴강할 반 ID를 입력하세요: ").strip(" ")
+            if record["반ID"] in ("", "/cancel"):
+                raise ui.InputCancelled()
+        elif field == "date":
+            record["휴강날짜"] = ui.ask_required("휴강 날짜(YYYY-MM-DD)")
+        else:
+            record["휴강교시"] = ui.ask_required("휴강 교시(공백으로 구분, 예: 3 4)")
+        issue = data.validate_cancellation(teacher_id, record, through=field)
+        if issue:
+            field = _retry(issue)
+        elif field == "class":
+            field = "date"
+        elif field == "date":
+            field = "periods"
+        else:
+            periods = data.parse_periods(record["휴강교시"])
+            if not _can_issue(data.ID_MAKEUP, len(periods), data.MAKEUPS):
+                return None
+            record["휴강교시"] = data.format_periods(periods)
+            return record
+
+
+def _input_makeup_slot(cancellation, record, pending, previous, split):
+    """개별 차수 입력. 성공하면 True, 보강 방식을 다시 선택해야 하면 False."""
+    field = "date"
+    while True:
+        if field == "date":
+            record["보강날짜"] = ui.ask_required("보강 날짜(YYYY-MM-DD)")
+            if not data.is_date(record["보강날짜"]):
+                print("[E_FILE_FORMAT] 날짜 형식이 올바르지 않습니다.")
+                continue
+            field = "period"
+        if field == "period":
+            record["보강교시"] = ui.ask_required("보강 교시(1~10)")
+            issue = data.validate_makeup_time(cancellation, record["보강날짜"], record["보강교시"], previous)
+            if issue:
+                field = _retry(issue)
+                if field == "previous_group":
+                    return False
+                continue
+            field = "room"
+        if field == "room":
+            record["강의실ID"] = ui.ask_required("강의실 ID")
+        if split and (field == "students" or "참여학생목록" not in record):
+            students = ui.ask_required("참여 학생 ID(공백으로 구분)").split(" ")
+            issue = data.validate_makeup_students(cancellation["반ID"], students)
+            if issue:
+                field = _retry(issue)
+                continue
+            record["참여학생목록"] = data.format_students(students)
+        issue = data.validate_makeup(cancellation, record, pending)
+        if not issue:
+            return True
+        field = _retry(issue)
+        if field in ("schedule", "students") and not split:
+            return False
+        if field == "schedule":
+            field = "date"
+            del record["참여학생목록"]
+
+
+def _print_group(group, rooms):
+    split = len(group) > 1
+    mode = f"분할 보강 {len(group)}차수" if split else "기본 보강"
+    print(f"[{group[0]['휴강교시']}교시 보강] {mode}")
+    for m in group:
+        students = data.parse_students(m["참여학생목록"])
+        room = m["강의실ID"]
+        turn = f"{m['차수']}차 " if split else ""
+        line = (f"  {turn}{m['보강날짜']} {m['보강교시']}교시 "
+                f"{room} {rooms.get(room, '')} 참여 {len(students)}명")
+        print(line + (f" ({' '.join(students)})" if split else ""))
+
+
+def _groups(cancellation, makeups):
+    return [[m for m in makeups if m["휴강교시"] == str(p)]
+            for p in data.parse_periods(cancellation["휴강교시"])]
+
+
+def _valid_for_save(teacher_id, cancellation, makeups, groups):
+    if data.validate_cancellation(teacher_id, cancellation):
+        return False
+    if not all(groups) or [m for group in groups for m in group] != makeups:
+        return False
+    pending = []
+    for m in makeups:
+        if data.validate_makeup(cancellation, m, pending):
+            return False
+        pending.append(m)
+    previous = None
+    for group in groups:
+        if data.validate_makeup_group(cancellation, group, previous):
+            return False
+        previous = group
+    return True
+
+
+def confirm_and_save_cancellation(cancellation, makeups, teacher_id):
+    """4.4절. 등록 작업 안에서 Y 확인 후에만 두 파일을 함께 저장한다."""
+    cls = data.find_class_by_id(cancellation["반ID"])
+    subjects = {s["과목ID"]: s["과목명"] for s in data.read_subjects()}
+    rooms = {r["강의실ID"]: r["강의실이름"] for r in data.read_rooms()}
+    day = cancellation["휴강날짜"]
+    print("===== 휴강·보강 최종 확인 =====")
+    class_label = cancellation["반ID"]
+    if cls:
+        class_label += f" ({subjects.get(cls['과목ID'], cls['과목ID'])} {cls['반이름']})"
+    print(f"대상 반: {class_label}")
+    labels = ", ".join(f"{p}교시" for p in data.parse_periods(cancellation["휴강교시"]))
+    print(f"휴강: {day}({data.weekday_for_date(day)}) {labels}")
+    groups = _groups(cancellation, makeups)
+    for group in groups:
+        if group:
+            _print_group(group, rooms)
+    if not ui.ask_yes_no("휴강과 위 보강 일정을 등록"):
+        return
+    data.require_unchanged()
+    if not _valid_for_save(teacher_id, cancellation, makeups, groups):
+        print(f"[E_CONCURRENT_EDIT] {errors.ERROR_MESSAGES[errors.E_CONCURRENT_EDIT]}")
+        return
+    cancellation_id, = data.next_ids(data.ID_CANCELLATION, 1)
+    ids = data.next_ids(data.ID_MAKEUP, len(makeups))
+    changes = {
+        data.CANCELLATIONS: data.read_cancellations() + [dict(cancellation, 휴강ID=cancellation_id)],
+        data.MAKEUPS: data.read_makeups() + [dict(m, 보강ID=i, 휴강ID=cancellation_id)
+                                         for m, i in zip(makeups, ids, strict=True)],
+    }
+    if data.write_all(changes):
+        print(f"[OK_CANCEL_ADD] 휴강 {cancellation_id}과 보강 {len(makeups)}건이 등록되었습니다.")
+    else:
+        print("[E_SAVE] 저장하지 못했습니다. 휴강과 보강은 등록되지 않았습니다.")
+
+
+@data.operation("강사")
+def register_cancellation(user):
+    """강사 메뉴 4번 진입점. user는 로그인 사용자 레코드이다."""
+    teacher_record = next(t for t in data.read_teachers() if t["사용자ID"] == user["사용자ID"])
+    teacher = teacher_record["강사ID"]
+    if not _can_issue(data.ID_CANCELLATION, 1, data.CANCELLATIONS):
+        return
+    if not _can_issue(data.ID_MAKEUP, 1, data.MAKEUPS):
+        return
+    today = data.now()[:10]
+    classes = [c for c in data.read_classes() if c["강사ID"] == teacher
+               and c["반상태"] == "개설" and c["종료날짜"] >= today]
+    if not classes:
+        print("휴강을 등록할 수 있는 담당 반이 없습니다.")
+        return
+    subjects = {s["과목ID"]: s["과목명"] for s in data.read_subjects()}
+    print(f"===== 강사 메뉴 ({teacher_record['이름']}님) > 휴강·보강 등록 =====")
+    print("반 ID | 반 이름 | 과목명 | 수업 요일 | 교시 | 수업 기간")
+    print("-------------------------------------------------------")
+    for c in classes:
+        periods = c["시작교시"]
+        if periods != c["종료교시"]:
+            periods += "~" + c["종료교시"]
+        print(f"{c['반ID']} | {c['반이름']} | {subjects[c['과목ID']]} | "
+              f"{'/'.join(c['요일목록'].split())} | {periods}교시 | {c['시작날짜']}~{c['종료날짜']}")
+    cancellation = _input_cancellation(teacher)
+    if cancellation is None:
+        return
+    periods = data.parse_periods(cancellation["휴강교시"])
+    data.require_unchanged()
+    cls = data.find_class_by_id(cancellation["반ID"])
+    day = cancellation["휴강날짜"]
+    labels = ", ".join(f"{p}교시" for p in periods)
+    print(f"휴강 대상: {cls['반ID']} ({subjects[cls['과목ID']]} {cls['반이름']}) "
+          f"{day}({data.weekday_for_date(day)}) {labels}")
+    pending = []
+    previous = None
+    for index, period in enumerate(periods):
+        while True:
+            print(f"===== 보강 방식 선택 ({period}교시) =====")
+            print("1. 기본 보강 (수강생 전원이 한 번에 참여)")
+            print("2. 분할 보강 (여러 차수로 나누어 진행)")
+            print("0. 휴강·보강 등록 취소")
+            choice = input("번호를 입력하세요: ").strip(" ")
+            if choice in ("0", "/cancel"):
+                raise ui.InputCancelled()
+            if choice not in ("1", "2"):
+                print(f"[E_MENU_CHOICE] {errors.ERROR_MESSAGES[errors.E_MENU_CHOICE]}")
+                continue
+            split = choice == "2"
+            students = data.enrolled_student_ids(cls["반ID"])
+            if split:
+                print("===== 보강 쪼개기 입력 =====")
+                print(f"반 ID: {cls['반ID']}")
+            else:
+                print("===== 보강 일정 입력 =====")
+                print(f"대상 반: {cls['반ID']} ({subjects[cls['과목ID']]} {cls['반이름']})")
+            print(f"휴강 날짜: {day}")
+            print(f"휴강 교시: {period}교시")
+            count = 1
+            if split:
+                print("보강 대상 수강생")
+                names = {s["학생ID"]: s["이름"] for s in data.read_students()}
+                for student in students:
+                    print(f"{student} {names[student]}")
+                if len(students) == 1:
+                    print("수강생이 1명이면 분할 보강을 할 수 없습니다.")
+                    continue
+                while True:
+                    value = ui.ask_required("보강 차수 개수를 입력하세요")
+                    if (value.isascii() and value.isdecimal() and not value.startswith("0")
+                            and len(value) <= len(str(len(students))) and 2 <= int(value) <= len(students)):
+                        count = int(value)
+                        break
+                    print(f"[E_FILE_FORMAT] 차수 개수는 2 이상 {len(students)} 이하여야 합니다.")
+                remaining = len(periods) - index - 1
+                if not _can_issue(data.ID_MAKEUP, len(pending) + count + remaining, data.MAKEUPS):
+                    return
+
+            group = []
+            while len(group) < count:
+                turn = len(group) + 1
+                record = {"보강ID": None, "휴강ID": None, "휴강교시": str(period), "차수": str(turn)}
+                if split:
+                    print(f"[{turn}차 보강]")
+                else:
+                    record["참여학생목록"] = data.format_students(students)
+                if not _input_makeup_slot(cancellation, record, pending + group,
+                                          previous if turn == 1 else None, split):
+                    group.clear()
+                    break
+                group.append(record)
+                if len(group) == count:
+                    issue = data.validate_makeup_group(cancellation, group, previous)
+                    if issue:
+                        field = _retry(issue)
+                        group.clear()
+                        if not split or field != "group":
+                            break
+            if not group:
+                continue
+            pending.extend(group)
+            previous = group
+            if not split:
+                print(f"대상 반: {cls['반ID']} ({subjects[cls['과목ID']]} {cls['반이름']})")
+            _print_group(group, {r["강의실ID"]: r["강의실이름"] for r in data.read_rooms()})
+            print("보강 일정의 등록 조건을 만족했습니다.")
+            break
+    confirm_and_save_cancellation(cancellation, pending, teacher)

@@ -59,6 +59,9 @@ ID_TEACHER    = "T"
 ID_SUBJECT    = "P"
 ID_CLASS      = "C"
 ID_ENROLLMENT = "E"
+ID_ROOM = "R"
+ID_CANCELLATION = "H"
+ID_MAKEUP = "M"
 
 # 저장할 때 쓰는 임시 파일 꼬리.  data/users.txt → data/users.txt.tmp
 TMP_SUFFIX = ".tmp"
@@ -398,7 +401,8 @@ def is_user_id(user_id):
 
 def is_inner_id(value, prefix):
     """종류에 맞는 내부 ID 형식과 0000 제외 조건을 검사한다."""
-    return (prefix in (ID_STUDENT, ID_TEACHER, ID_SUBJECT, ID_CLASS, ID_ENROLLMENT)
+    return (prefix in (ID_STUDENT, ID_TEACHER, ID_SUBJECT, ID_CLASS, ID_ENROLLMENT,
+                       ID_ROOM, ID_CANCELLATION, ID_MAKEUP)
             and isinstance(value, str)
             and re.fullmatch(re.escape(prefix) + r"[0-9]{4}", value) is not None
             and value[1:] != "0000")
@@ -1028,3 +1032,129 @@ def _guard_operation(function, role):
 def operation(role):
     """업무 함수에 @data.operation(역할)로 적용한다."""
     return lambda function: _guard_operation(function, role)
+
+
+def weekday_for_date(day):
+    return WEEKDAYS[datetime.date.fromisoformat(day).weekday()]
+
+
+def find_class_by_id(class_id):
+    return next((c for c in read_classes() if c["반ID"] == class_id), None)
+
+
+def enrolled_student_ids(class_id):
+    return sorted(e["학생ID"] for e in read_enrollments()
+                  if e["반ID"] == class_id and e["등록상태"] == "수강중")
+
+
+def _period_start(day, period):
+    return f"{day} {8 + int(period):02}:00"
+
+
+def validate_cancellation(teacher_id, cancellation, through="periods"):
+    """7.1절. 성공 시 None, 실패 시 (오류 코드, 안내, 재입력 항목)."""
+    class_id = cancellation["반ID"]
+    if not is_inner_id(class_id, ID_CLASS):
+        return "E_FILE_FORMAT", "반 ID 형식이 올바르지 않습니다.", "class"
+    cls = find_class_by_id(class_id)
+    if cls is None:
+        return "E_REF_MISSING", "해당 반을 찾을 수 없습니다.", "class"
+    if cls["강사ID"] != teacher_id:
+        return "E_NO_PERMISSION", "본인이 담당하는 반만 휴강할 수 있습니다.", "class"
+    if cls["반상태"] != "개설":
+        return "E_CLASS_CLOSED", "폐강된 반은 휴강할 수 없습니다.", "class"
+    if not enrolled_student_ids(class_id):
+        return "E_NO_STUDENTS", "수강중인 학생이 없어 휴강할 수 없습니다.", "class"
+    if through == "class":
+        return None
+
+    day = cancellation["휴강날짜"]
+    if not is_date(day):
+        return "E_FILE_FORMAT", "날짜 형식이 올바르지 않습니다. 예: 2026-11-18", "date"
+    if not cls["시작날짜"] <= day <= cls["종료날짜"] or weekday_for_date(day) not in cls["요일목록"].split():
+        return "E_NOT_CLASS_DAY", "해당 날짜는 이 반의 수업일이 아닙니다.", "date"
+    if through == "date":
+        return None
+
+    parts = cancellation["휴강교시"].split(" ")
+    if not all(map(is_valid_period, parts)) or len(set(parts)) != len(parts):
+        return "E_FILE_FORMAT", "휴강 교시 형식이 올바르지 않습니다. 예: 3 4", "periods"
+    periods = sorted(map(int, parts))
+    for p in periods:
+        if not int(cls["시작교시"]) <= p <= int(cls["종료교시"]):
+            return "E_NOT_CLASS_PERIOD", f"{p}교시는 이 반의 수업 교시가 아닙니다.", "periods"
+    if _period_start(day, periods[0]) < now():
+        return "E_DATE_PAST", "이미 시작했거나 지난 수업은 휴강할 수 없습니다.", "date"
+    for record in read_cancellations():
+        if record["반ID"] == class_id and record["휴강날짜"] == day:
+            overlap = set(periods).intersection(parse_periods(record["휴강교시"]))
+            if overlap:
+                return "E_ALREADY_CANCELLED", f"{min(overlap)}교시는 이미 휴강으로 등록되어 있습니다.", "periods"
+    return None
+
+
+def validate_makeup_time(cancellation, day, period, previous_group=None):
+    """기본·분할 첫 차수에서 강의실을 묻기 전에 호출한다."""
+    if not is_date(day):
+        return "E_FILE_FORMAT", "날짜 형식이 올바르지 않습니다.", "date"
+    if not is_valid_period(period):
+        return "E_FILE_FORMAT", "보강 교시는 1~10 사이의 정수여야 합니다.", "period"
+    if previous_group:
+        last = previous_group[-1]
+        if (day, int(period)) <= (last["보강날짜"], int(last["보강교시"])):
+            return "E_MAKEUP_ORDER", "앞 교시의 보강이 끝난 뒤에 시작해야 합니다.", "previous_group"
+    if _period_start(day, period) < now():
+        return "E_DATE_PAST", "지난 시간에는 보강을 등록할 수 없습니다.", "date"
+    if day == cancellation["휴강날짜"] and int(period) in parse_periods(cancellation["휴강교시"]):
+        return "E_MAKEUP_ORDER", "휴강할 날짜의 같은 교시에는 보강을 등록할 수 없습니다.", "period"
+    return None
+
+
+def validate_makeup_students(class_id, students):
+    if not students or not all(is_inner_id(student, ID_STUDENT) for student in students):
+        return "E_FILE_FORMAT", "학생 ID 형식이 올바르지 않습니다.", "students"
+    outside = sorted(set(students).difference(enrolled_student_ids(class_id)))
+    if outside:
+        return "E_FILE_FORMAT", f"이 반의 보강 대상이 아닌 학생이 있습니다: {' '.join(outside)}", "students"
+    seen = set()
+    repeated = set()
+    for student in students:
+        if student in seen:
+            repeated.add(student)
+        seen.add(student)
+    if repeated:
+        return "E_FILE_FORMAT", f"같은 교시의 보강에 두 번 배정된 학생이 있습니다: {' '.join(sorted(repeated))}", "students"
+    return None
+
+
+def validate_makeup(cancellation, makeup, pending_makeups):
+    """7.3절. 한 차수의 수용 인원 → 강사 → 강의실 → 학생 충돌 순으로 검사한다."""
+    day, period = makeup["보강날짜"], makeup["보강교시"]
+    issue = validate_makeup_time(cancellation, day, period)
+    if issue:
+        return issue
+    room = makeup["강의실ID"]
+    if not is_inner_id(room, ID_ROOM):
+        return "E_FILE_FORMAT", "강의실 ID 형식이 올바르지 않습니다.", "room"
+    students = makeup["참여학생목록"].split(" ")
+    issue = validate_makeup_students(cancellation["반ID"], students)
+    if issue:
+        return issue
+    pending = dict(pending_makeups=pending_makeups, pending_cancellation=cancellation)
+    status = check_room_availability(room, len(students), day, int(period), **pending)
+    if status == "not_found":
+        return "E_REF_MISSING", "존재하지 않는 강의실 ID입니다.", "room"
+    if status == "inactive":
+        return "E_ROOM_INACTIVE", "사용중지 상태의 강의실에는 보강을 등록할 수 없습니다.", "room"
+    if status == "capacity":
+        return "E_ROOM_CAPACITY", "강의실의 최대 수용 인원을 초과합니다.", "schedule"
+    slot = dict(date_text=day, periods=[int(period)], **pending)
+    teacher = find_class_by_id(cancellation["반ID"])["강사ID"]
+    if find_schedule_conflicts(person_type="teacher", person_id=teacher, **slot):
+        return "E_TEACHER_CONFLICT", "해당 시간에 담당 강사의 다른 수업이 존재합니다.", "schedule"
+    if status == "conflict":
+        return "E_ROOM_CONFLICT", "해당 시간에 강의실이 이미 사용 중입니다.", "schedule"
+    for student in students:
+        if find_schedule_conflicts(person_type="student", person_id=student, **slot):
+            return "E_STUDENT_CONFLICT", "해당 시간에 다른 수업이 있는 수강생이 존재합니다.", "schedule"
+    return None
