@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 
 import errors
-
+import makeup_split
 
 # 데이터 폴더는 이 파일과 같은 폴더 아래의 data 다. (2.2)
 # Path("data") 로 쓰면 "지금 터미널이 있는 폴더" 기준이 되어서,
@@ -1157,5 +1157,20 @@ def validate_makeup(cancellation, makeup, pending_makeups):
     for student in students:
         if find_schedule_conflicts(person_type="student", person_id=student, **slot):
             return "E_STUDENT_CONFLICT", "해당 시간에 다른 수업이 있는 수강생이 존재합니다.", "schedule"
+
+
+def validate_makeup_group(cancellation, group, previous_group=None):
+    return makeup_split.validate_makeup_group(
+        cancellation,
+        group,
+        previous_group,
+        enrolled_student_ids=enrolled_student_ids,
+        validate_makeup_students=validate_makeup_students,
+        find_class_by_id=find_class_by_id,
+        read_cancellations=lambda: read_cancellations(),
+        get_class_sessions_on=lambda cls, day, cancellations: (
+            get_class_sessions_on(cls, day, cancellations)
+        ),
+    )
     return None
 
