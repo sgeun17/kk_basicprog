@@ -1157,7 +1157,7 @@ def validate_makeup(cancellation, makeup, pending_makeups):
     for student in students:
         if find_schedule_conflicts(person_type="student", person_id=student, **slot):
             return "E_STUDENT_CONFLICT", "해당 시간에 다른 수업이 있는 수강생이 존재합니다.", "schedule"
-
+    return None
 
 def validate_makeup_group(cancellation, group, previous_group=None):
     return makeup_split.validate_makeup_group(
@@ -1172,5 +1172,4 @@ def validate_makeup_group(cancellation, group, previous_group=None):
             get_class_sessions_on(cls, day, cancellations)
         ),
     )
-    return None
 
