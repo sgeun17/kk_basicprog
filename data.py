@@ -425,6 +425,12 @@ def is_class_name(name):
     return isinstance(name, str) and re.fullmatch(r"[A-Z]반", name) is not None
 
 
+def is_room_name(name):
+    """4.2.4 강의실 이름. 1~10자, 숫자·한글·로마자·표준공백·'-'만, '-'만으로 된 이름 불가."""
+    return (isinstance(name, str) and re.fullmatch(r"[가-힣A-Za-z0-9 \-]{1,10}", name) is not None
+            and name.strip("-") != "" and name == name.strip(" ") and "  " not in name)
+
+
 def is_password(password):
     """4.3 비밀번호. 8~20자, 로마자 대소문자·숫자·! @ # $ % 만. 공백·탭은 안 된다."""
     return _PASSWORD.fullmatch(password) is not None
@@ -595,6 +601,24 @@ def display_class_status(class_):
     return "종료"
 
 
+def is_class_finished(class_, now):
+    """5.6.6 종료 날짜가 가상 현재 날짜보다 이전이면 True. 같은 날은 끝나지 않은 것으로 본다."""
+    return class_["종료날짜"] < now[:10]
+
+
+def get_room_current_usage(room_id, today, classes, cancellations, makeups):
+    """6.1 강의실의 현행 사용(4.16.2) 반 리스트와 보강 리스트를 돌려준다."""
+    current_classes = [c for c in classes
+                       if c["반상태"] == "개설" and c["종료날짜"] >= today
+                       and room_id in parse_room_assignment(c["강의실배정"]).values()]
+    open_ids = {c["반ID"] for c in classes if c["반상태"] == "개설"}
+    class_of = {h["휴강ID"]: h["반ID"] for h in cancellations}
+    current_makeups = [m for m in makeups
+                       if m["강의실ID"] == room_id and m["보강날짜"] >= today
+                       and class_of.get(m["휴강ID"]) in open_ids]
+    return current_classes, current_makeups
+
+
 def count_enrolled(class_id):
     """해당 반에서 취소되지 않은 수강 등록 수를 반환한다."""
     return sum(e["반ID"] == class_id and e["등록상태"] == "수강중" for e in read_enrollments())
@@ -757,7 +781,7 @@ def check_references(tables):
     return problems
 
 
-def check_relations(tables):
+def check_relations(tables, now=None):
     """형식·ID 검사를 통과한 데이터의 일정·정원·수강 관계를 검사한다."""
     problems, valid_classes, open_classes, names = [], {}, [], set()
     for lineno, class_ in enumerate(tables.get(CLASSES, []), start=2):
@@ -797,7 +821,8 @@ def check_relations(tables):
             problems.append(_problem(ENROLLMENTS, lineno, errors.E_FILE_FORMAT,
                                      "퇴원 학생의 수강중 등록이 남아 있습니다.", 7))
         related_class = classes.get(class_id)
-        if related_class is not None and related_class["반상태"] == "폐강":
+        if (related_class is not None and related_class["반상태"] == "폐강"
+                and not (now and is_class_finished(related_class, now))):
             problems.append(_problem(ENROLLMENTS, lineno, errors.E_FILE_FORMAT,
                                      "폐강 반의 수강중 등록이 남아 있습니다.", 7))
         pair = (student_id, class_id)
@@ -892,7 +917,11 @@ def check_integrity():
             continue
         tables[path] = records
     problems.extend(check_references(tables))
-    problems.extend(check_relations(tables))
+    try:
+        current = read_datetime()[-1] if DATETIME in readable else None
+    except errors.DataError:
+        current = None
+    problems.extend(check_relations(tables, current if current and is_datetime(current) else None))
     if DATETIME in readable:
         try:
             lines = read_datetime()
@@ -959,7 +988,7 @@ def validate_changes(changes):
             problems.extend(check_duplicate_ids(path, rows))
     if not problems:
         problems.extend(check_references(tables))
-        problems.extend(check_relations(tables))
+        problems.extend(check_relations(tables, now()))
         problems.extend(check_time_history(read_datetime(), tables[ENROLLMENTS]))
     if problems:
         raise problems[0]

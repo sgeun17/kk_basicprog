@@ -18,11 +18,14 @@ enrollment.py 를 import 하면 둘이 서로 기대게 되어 구조를 설명�
     manage_teachers   6.6.2
     manage_subjects   6.6.3
     manage_classes    6.6.4
+    manage_rooms      6.6.9 (원장 메뉴 10번)
 
 값 검사(data.is_*)와 공통 계산(data.next_id, data.count_enrolled,
 data.is_schedule, data.is_schedule_conflict, data.sort_weekday_list,
 data.display_class_status, data.write_all)은 data.py의 공통 구현을 사용한다.
 """
+
+import datetime
 
 import data
 import errors
@@ -121,16 +124,47 @@ def _term(class_):
     return f"{class_['시작날짜']} ~ {class_['종료날짜']}"
 
 
+def _assignment(class_):
+    """반의 강의실배정을 {(요일, 교시): 강의실ID} 로 읽는다. 배정이 없으면 빈 딕셔너리."""
+    text = class_.get("강의실배정", data.EMPTY)
+    return {} if text in ("", data.EMPTY) else data.parse_room_assignment(text)
+
+
+def _slots(class_):
+    """4.12.2 표준형 순서(월 → 일, 같은 요일은 교시 오름차순)의 (요일, 교시) 목록."""
+    weekdays = class_["요일목록"].split(" ")
+    periods = range(int(class_["시작교시"]), int(class_["종료교시"]) + 1)
+    return [(weekday, period) for weekday in data.WEEKDAYS if weekday in weekdays
+            for period in periods]
+
+
+def _class_dates(class_, weekday):
+    """수업 기간 중 그 요일에 해당하는 날짜(YYYY-MM-DD) 목록."""
+    day = datetime.date.fromisoformat(class_["시작날짜"])
+    end = datetime.date.fromisoformat(class_["종료날짜"])
+    dates = []
+    while day <= end:
+        if data.WEEKDAYS[day.weekday()] == weekday:
+            dates.append(day.isoformat())
+        day += datetime.timedelta(days=1)
+    return dates
+
+
+def _is_upcoming(date_text, period, now):
+    """가상 현재 일시 이후에 시작하는 교시인지. 교시 시작 = (7 + 교시)시 다음 정각. (4.10)"""
+    return f"{date_text} {8 + int(period):02}:00" > now
+
+
 def _class_status(class_):
     """4.6.3 조회용 반 상태. 저장 상태는 변경하지 않는다."""
     return data.display_class_status(class_)
 
 
 def _enroll_status(enrollment, class_):
-    """4.6.4 표시 상태(수강중/수강 완료/취소)."""
+    """4.6.4 표시 상태(수강중/수강 완료/취소). 종강 후 폐강된 반도 수강 완료다. (8.4)"""
     if enrollment["등록상태"] == "취소":
         return "취소"
-    if class_ is not None and _class_status(class_) == "종료":
+    if class_ is not None and data.is_class_finished(class_, data.now()):
         return "수강 완료"
     return "수강중"
 
@@ -909,6 +943,9 @@ def show_class(user):
     print(f" 정원:      {class_['정원']}")
     print(f" 현재인원:  {_enrolled_text(class_['반ID'])}")
     print(f" 상태:      {_class_status(class_)}")
+    if _assignment(class_):
+        print()
+        _print_assignment(_assignment(class_), _slots(class_))
     print()
     print(" 수강생:")
     if not enrollments:
@@ -937,12 +974,84 @@ def _conflicting_classes(class_, teacher_id, classes, except_id=None):
     return found
 
 
-def _print_conflicts(conflicts, subjects):
-    """6.6.4.3 강사 시간 충돌 목록."""
+def _print_conflicts(conflicts, subjects, items=()):
+    """6.6.4.3 강사 시간 충돌 목록. items 는 find_schedule_conflicts 의 결과(보강 등)."""
     _print_error(errors.E_TEACHER_CONFLICT)
     for other in conflicts:
         print(f"  {other['반ID']}  {_class_title(other, subjects):<14}"
               f"{other['요일목록']:<8}{_periods(other):<10}{_term(other)}")
+    _print_schedule_items(items, data.read_classes(), subjects,
+                          skip={other["반ID"] for other in conflicts})
+
+
+def _print_schedule_items(items, classes, subjects, skip=()):
+    """find_schedule_conflicts 결과를 반 한 줄, 보강 한 줄씩 출력한다."""
+    shown = set(skip)
+    for item in items:
+        key = item["class_id"] if item["kind"] == "regular" else item["source_id"]
+        if key in shown:
+            continue
+        shown.add(key)
+        other = _find(classes, "반ID", item["class_id"])
+        title = data.EMPTY if other is None else _class_title(other, subjects)
+        if item["kind"] == "regular" and other is not None:
+            print(f"  {other['반ID']}  {title:<14}"
+                  f"{other['요일목록']:<8}{_periods(other):<10}{_term(other)}")
+        elif item["kind"] == "makeup":
+            print(f"  {item['source_id']}  {item['date']} {item['period']}교시 "
+                  f"{item['class_id']} {title} 보강")
+
+
+def _print_assignment(assignment, slots):
+    """6.6.4.2 / 6.6.4.3 강의실 배정 표시. 4.12.2 표준형 순서."""
+    print(" 강의실 배정:")
+    for weekday, period in slots:
+        print(f"   {weekday}요일 {period}교시: {assignment.get((weekday, period), data.EMPTY)}")
+
+
+def _min_room_capacity(assignment, rooms):
+    """배정된 강의실의 최대 수용 인원 중 최솟값."""
+    capacities = [int(r["수용인원"]) for r in rooms if r["강의실ID"] in assignment.values()]
+    return min(capacities) if capacities else 0
+
+
+def _print_room_capacity_error(capacity, minimum):
+    _print_error("E_ROOM_CAPACITY",
+                 f"정원({capacity})은 배정 강의실의 최소 수용 인원({minimum}) 이하여야 합니다.")
+
+
+def _room_conflicts(room_id, capacity, date_text, period, exclude=None):
+    """check_room_availability 로 한 날짜·교시를 본다. (결과, 충돌 일정 목록)
+
+    수용 인원 부족("capacity")이 먼저 걸리면 시간 겹침을 보지 못하므로,
+    그때는 find_schedule_conflicts 로 겹침을 따로 확인한다.
+    """
+    result = data.check_room_availability(room_id, capacity, date_text, period, exclude=exclude)
+    items = []
+    if result in ("conflict", "capacity"):
+        items = data.find_schedule_conflicts(room_id=room_id, date_text=date_text,
+                                             periods=[period], exclude=exclude)
+    return result, items
+
+
+def _upcoming_sessions(class_, slots=None):
+    """가상 현재 일시 이후 실제로 열리는 정규 수업의 (날짜, 교시). 휴강 교시는 뺀다."""
+    now = data.now()
+    cancellations = data.read_cancellations()
+    for weekday, period in slots if slots is not None else _slots(class_):
+        for date_text in _class_dates(class_, weekday):
+            if not _is_upcoming(date_text, period, now):
+                continue
+            if period in data.get_class_sessions_on(class_, date_text, cancellations):
+                yield date_text, period
+
+
+def _upcoming_makeups(class_):
+    """그 반에 연결된 예정된 보강. 보강 날짜 ≥ 가상 현재 날짜. (6.6.4.4)"""
+    today = data.now()[:10]
+    cancel_ids = {c["휴강ID"] for c in data.read_cancellations() if c["반ID"] == class_["반ID"]}
+    return [m for m in data.read_makeups()
+            if m["휴강ID"] in cancel_ids and m["보강날짜"] >= today]
 
 
 def _is_name_taken(classes, subject_id, class_name, except_id=None):
@@ -986,7 +1095,11 @@ def _ask_weekdays(label):
 
 @data.operation("원장")
 def open_class(user):
-    """6.6.4.3 개설. 입력 → 검사 → 요약·확인 → 저장."""
+    """6.6.4.3 개설. 입력 → 강의실 배정 → 검사 → 요약·확인 → 저장."""
+    if not data.can_issue_id(data.ID_CLASS, 1):
+        _print_error(errors.E_SAVE, "classes.txt: ID 번호가 9999에 도달하여 등록할 수 없습니다.")
+        return
+
     subjects = data.read_subjects()
     teachers = data.read_teachers()
     classes = data.read_classes()
@@ -999,50 +1112,140 @@ def open_class(user):
         start_period, end_period = _ask_periods()
         start_date, end_date = _ask_term(weekdays, start_period, end_period)
         capacity = _ask_capacity("정원")
+        new_class = {
+            "반ID": None,
+            "과목ID": subject["과목ID"],
+            "반이름": class_name,
+            "강사ID": teacher["강사ID"],
+            "요일목록": weekdays,
+            "시작교시": start_period,
+            "종료교시": end_period,
+            "시작날짜": start_date,
+            "종료날짜": end_date,
+            "정원": capacity,
+            "반상태": "개설",
+        }
+        assignment = _ask_room_assignment(new_class)
     except ui.InputCancelled:
         return
-
-    class_id = data.next_id(data.ID_CLASS)
-    new_class = {
-        "반ID": class_id,
-        "과목ID": subject["과목ID"],
-        "반이름": class_name,
-        "강사ID": teacher["강사ID"],
-        "요일목록": weekdays,
-        "시작교시": start_period,
-        "종료교시": end_period,
-        "시작날짜": start_date,
-        "종료날짜": end_date,
-        "정원": capacity,
-        "반상태": "개설",
-    }
 
     if _is_name_taken(classes, subject["과목ID"], class_name):
         _print_error(errors.E_CLASS_NAME_DUPLICATE)
         return
 
     conflicts = _conflicting_classes(new_class, teacher["강사ID"], classes)
-    if conflicts:
-        _print_conflicts(conflicts, subjects)
+    makeups = [item for date_text, period in _new_class_sessions(new_class)
+               for item in data.find_schedule_conflicts(
+                   person_type="teacher", person_id=teacher["강사ID"],
+                   date_text=date_text, periods=[period])
+               if item["kind"] == "makeup"]
+    if conflicts or makeups:
+        _print_conflicts(conflicts, subjects, makeups)
         return
 
+    rooms = data.read_rooms()
     print()
-    print(f" 과목:      {subject['과목ID']} {subject['과목명']}")
-    print(f" 반이름:    {class_name}")
-    print(f" 담당강사:  {teacher['강사ID']} {teacher['이름']}")
-    print(f" 요일:      {weekdays}")
-    print(f" 교시:      {_periods(new_class)}")
-    print(f" 기간:      {_term(new_class)}")
-    print(f" 정원:      {capacity}")
+    print("===== 반 개설 최종 확인 =====")
+    print()
+    print(f" 과목: {subject['과목ID']} {subject['과목명']}")
+    print(f" 반 이름: {class_name}")
+    print(f" 담당 강사: {teacher['강사ID']} {teacher['이름']}")
+    print()
+    print(f" 요일: {weekdays}")
+    print(f" 교시: {_periods(new_class)}")
+    print(f" 기간: {_term(new_class)}")
+    print(f" 정원: {new_class['정원']}")
+    print()
+    _print_assignment(assignment, _slots(new_class))
+    print()
+    print(f" 배정 강의실의 최소 최대 수용 인원: {_min_room_capacity(assignment, rooms)}명")
+    print(f" 반 정원: {new_class['정원']}명")
     print()
     print(" 강사 시간 충돌 검사: 이상 없음")
+    print(" 강의실 시간 충돌 검사: 이상 없음")
+    print(" 강의실 수용 인원 검사: 이상 없음")
     print()
-    if not ui.ask_yes_no(f"반 {class_id}({subject['과목명']} {class_name})을(를) 개설"):
+    if not ui.ask_yes_no("반을 개설"):
         return
 
+    class_id = data.next_id(data.ID_CLASS)
+    new_class["반ID"] = class_id
+    new_class["강의실배정"] = data.format_room_assignment(assignment)
     classes.append(new_class)
     if _save_one(data.write_classes, classes):
         print(f"[OK_CLASS_ADD] 반 {class_id}({subject['과목명']} {class_name})이 개설되었습니다.")
+
+
+def _new_class_sessions(class_):
+    """개설할 반의 운영 기간 중 실제 수업 (날짜, 교시). 아직 휴강이 없으므로 모든 교시다."""
+    for weekday, period in _slots(class_):
+        for date_text in _class_dates(class_, weekday):
+            yield date_text, period
+
+
+def _ask_room_id(weekday, period, rooms):
+    """한 요일·교시의 강의실 ID. 형식이 틀리거나 없으면 [E_REF_MISSING] 후 재입력."""
+    while True:
+        room_id = ui.ask_required(f"{weekday}요일 {period}교시 강의실 ID")
+        if data.is_inner_id(room_id, data.ID_ROOM) and _find(rooms, "강의실ID", room_id):
+            return room_id
+        _print_error(errors.E_REF_MISSING, "존재하지 않는 강의실 ID입니다.")
+
+
+def _ask_room_assignment(class_):
+    """6.6.4.3 요일·교시별 강의실 배정. 검사를 모두 통과한 {(요일, 교시): 강의실ID} 를 돌려준다.
+
+    정원을 다시 입력하면 class_["정원"] 이 바뀐다.
+    """
+    rooms = data.read_rooms()
+    subjects = data.read_subjects()
+    classes = data.read_classes()
+    slots = _slots(class_)
+    assignment = {}
+    pending = slots
+
+    print()
+    print("요일·교시별 강의실 배정")
+    while True:
+        for weekday, period in pending:
+            assignment[(weekday, period)] = _ask_room_id(weekday, period, rooms)
+
+        pending = []
+        for weekday, period in slots:
+            room_id = assignment[(weekday, period)]
+            room = _find(rooms, "강의실ID", room_id)
+            if room["강의실상태"] != "사용":
+                _print_error("E_ROOM_INACTIVE", "사용중지된 강의실은 배정할 수 없습니다.")
+                pending.append((weekday, period))
+                continue
+            items = []
+            for date_text in _class_dates(class_, weekday):
+                items += _room_conflicts(room_id, int(class_["정원"]), date_text, period)[1]
+            if items:
+                _print_error("E_ROOM_CONFLICT", f"{weekday} {period}교시에 {room_id}를 쓰는 "
+                                                "다음 반과 수업 시간이 충돌합니다:")
+                _print_schedule_items(items, classes, subjects)
+                pending.append((weekday, period))
+        if pending:
+            continue
+
+        minimum = _min_room_capacity(assignment, rooms)
+        if int(class_["정원"]) <= minimum:
+            return assignment
+
+        _print_room_capacity_error(class_["정원"], minimum)
+        while True:
+            print("1. 정원 다시 입력")
+            print("2. 강의실 배정 다시 입력")
+            choice = ui.ask_menu_choice([1, 2])
+            if choice is not None:
+                break
+        if choice == 1:
+            class_["정원"] = _ask_capacity("정원")
+        else:
+            pending = [slot for slot in slots
+                       if int(_find(rooms, "강의실ID", assignment[slot])["수용인원"])
+                       < int(class_["정원"])]
 
 
 def _ask_reference(label, records, key, missing_message):
@@ -1107,14 +1310,16 @@ def _ask_term(weekdays, start_period, end_period):
 CLASS_FIELD_SCREEN = """1. 반 이름
 2. 담당 강사
 3. 정원
+4. 강의실
 0. 이전 메뉴"""
 
 
 @data.operation("원장")
 def update_class(user):
-    """6.6.4.4 수정. 반 이름·담당 강사·정원만 바꿀 수 있다.
+    """6.6.4.4 수정. 반 이름·담당 강사·정원·강의실만 바꿀 수 있다.
 
     수업 일정(요일·교시·기간)은 바꾸지 않는다. 바꾸려면 폐강한 뒤 새로 개설한다.
+    변경값은 반 레코드 복사본에 반영하고 검사를 통과한 뒤 저장한다. (설계 6.3)
     """
     classes = data.read_classes()
     class_ = _ask_id("수정할 반 ID를 입력하세요", classes,
@@ -1129,24 +1334,30 @@ def update_class(user):
     while True:
         print()
         print(CLASS_FIELD_SCREEN)
-        choice = ui.ask_menu_choice([1, 2, 3, 0])
+        choice = ui.ask_menu_choice([1, 2, 3, 4, 0])
         if choice is None:
             continue
         if choice == 0:
             return
 
+        draft = dict(class_)
         try:
             if choice == 1:
-                changed = _change_class_name(class_, classes)
+                changed = _change_class_name(draft, classes)
             elif choice == 2:
-                changed = _change_class_teacher(class_, classes)
+                changed = _change_class_teacher(draft, classes)
+            elif choice == 3:
+                changed = _change_class_capacity(draft)
             else:
-                changed = _change_class_capacity(class_)
+                changed = _change_class_rooms(draft)
         except ui.InputCancelled:
             return
 
+        if changed is None:
+            continue
         if not changed:
             return
+        class_.update(draft)
         if _save_one(data.write_classes, classes):
             print(f"[OK_CLASS_UPDATE] 반 {class_['반ID']}의 정보가 수정되었습니다.")
         return
@@ -1163,33 +1374,145 @@ def _change_class_name(class_, classes):
 
 
 def _change_class_teacher(class_, classes):
-    """6.6.4.4 담당 강사. 재직 강사여야 하고, 새 강사 기준으로 시간 충돌을 다시 본다."""
+    """6.6.4.4 담당 강사. 재직 강사여야 하고, 새 강사 기준으로 시간 충돌을 다시 본다.
+
+    이 반의 예정 정규 수업과 예정 보강을 새 강사의 다른 정규 수업·보강과 비교한다.
+    충돌하면 강사 ID 를 다시 입력받는다.
+    """
     teachers = data.read_teachers()
-    teacher = _ask_teacher_in_service(teachers)
+    subjects = data.read_subjects()
+    class_id = class_["반ID"]
+    while True:
+        teacher = _ask_teacher_in_service(teachers)
+        teacher_id = teacher["강사ID"]
 
-    conflicts = _conflicting_classes(class_, teacher["강사ID"], classes, except_id=class_["반ID"])
-    if conflicts:
-        _print_conflicts(conflicts, data.read_subjects())
-        return False
+        conflicts = _conflicting_classes(class_, teacher_id, classes, except_id=class_id)
+        items = []
+        for date_text, period in _upcoming_sessions(class_):
+            items += data.find_schedule_conflicts(
+                person_type="teacher", person_id=teacher_id, date_text=date_text,
+                periods=[period], exclude=("regular", class_id, date_text, period))
+        for makeup in _upcoming_makeups(class_):
+            items += data.find_schedule_conflicts(
+                person_type="teacher", person_id=teacher_id, date_text=makeup["보강날짜"],
+                periods=[int(makeup["보강교시"])], exclude=("makeup", makeup["보강ID"]))
+        items = [item for item in items if item["class_id"] != class_id]
 
-    class_["강사ID"] = teacher["강사ID"]
-    return True
+        if conflicts or items:
+            _print_conflicts(conflicts, subjects, items)
+            continue
+
+        class_["강사ID"] = teacher_id
+        return True
 
 
 def _change_class_capacity(class_):
-    """6.6.4.4 정원. 1~99 이고, 현재 "수강중" 등록 수보다 작을 수 없다."""
-    capacity = _ask_capacity("새 정원")
+    """6.6.4.4 정원. 1~99, 현재 "수강중" 등록 수 이상, 배정 강의실의 최소 수용 인원 이하."""
     enrolled = _enrolled(class_["반ID"])
-    if int(capacity) < enrolled:
-        _print_error(errors.E_CAPACITY_UNDER)
+    rooms = data.read_rooms()
+    assignment = _assignment(class_)
+    while True:
+        capacity = _ask_capacity("새 정원")
+        if int(capacity) < enrolled:
+            _print_error(errors.E_CAPACITY_UNDER)
+            continue
+        if assignment:
+            minimum = _min_room_capacity(assignment, rooms)
+            if int(capacity) > minimum:
+                _print_room_capacity_error(capacity, minimum)
+                continue
+            if not _check_upcoming_rooms(class_, assignment, int(capacity)):
+                continue
+        class_["정원"] = capacity
+        return True
+
+
+def _check_upcoming_rooms(class_, assignment, capacity, slots=None):
+    """설계 6.3 — 예정 정규 수업마다 check_room_availability 로 다시 본다.
+
+    실패하면 사유와 날짜·교시를 출력하고 False.
+    """
+    classes = data.read_classes()
+    subjects = data.read_subjects()
+    for date_text, period in _upcoming_sessions(class_, slots):
+        room_id = assignment.get((data.weekday_for_date(date_text), period))
+        if room_id is None:
+            continue
+        exclude = ("regular", class_["반ID"], date_text, period)
+        result, items = _room_conflicts(room_id, capacity, date_text, period, exclude)
+        if result == "not_found":
+            _print_error(errors.E_REF_MISSING, "존재하지 않는 강의실 ID입니다.")
+        elif result == "inactive":
+            _print_error("E_ROOM_INACTIVE", "사용중지된 강의실은 배정할 수 없습니다.")
+        elif items:
+            _print_error("E_ROOM_CONFLICT", f"{date_text} {period}교시에 {room_id}를 쓰는 "
+                                            "다음 반과 수업 시간이 충돌합니다:")
+            _print_schedule_items(items, classes, subjects)
+        elif result == "capacity":
+            _print_error("E_ROOM_CAPACITY", f"{date_text} {period}교시: 정원({capacity})이 "
+                                            f"{room_id}의 최대 수용 인원을 초과합니다.")
+        else:
+            continue
         return False
-    class_["정원"] = capacity
     return True
+
+
+def _change_class_rooms(class_):
+    """6.6.4.4 강의실. 바꿀 요일·교시를 고른 뒤 새 강의실 ID 를 받는다.
+
+    정규 수업 배정만 바꾸고, makeups.txt 에 저장된 보강의 강의실은 바꾸지 않는다.
+    빈 입력이면 None(필드 선택 메뉴로).
+    """
+    rooms = data.read_rooms()
+    assignment = _assignment(class_)
+    slots = _slots(class_)
+
+    print()
+    print(" 강의실 배정:")
+    for number, (weekday, period) in enumerate(slots, 1):
+        print(f"  {number}. {weekday}요일 {period}교시: "
+              f"{assignment.get((weekday, period), data.EMPTY)}")
+    print("  0. 이전 메뉴")
+    while True:
+        choice = ui.ask_menu_choice(list(range(len(slots) + 1)))
+        if choice is not None:
+            break
+    if choice == 0:
+        return None
+    slot = slots[choice - 1]
+
+    while True:
+        room_id = ui.ask_target(f"{slot[0]}요일 {slot[1]}교시 새 강의실 ID")
+        if room_id is None:
+            return None
+        room = _find(rooms, "강의실ID", room_id) if data.is_inner_id(room_id, data.ID_ROOM) else None
+        if room is None:
+            _print_error(errors.E_REF_MISSING, "존재하지 않는 강의실 ID입니다.")
+            continue
+        if room["강의실상태"] != "사용":
+            _print_error("E_ROOM_INACTIVE", "사용중지된 강의실은 배정할 수 없습니다.")
+            continue
+
+        changed = dict(assignment)
+        changed[slot] = room_id
+        minimum = _min_room_capacity(changed, rooms)
+        if int(class_["정원"]) > minimum:
+            _print_room_capacity_error(class_["정원"], minimum)
+            continue
+        if not _check_upcoming_rooms(class_, changed, int(class_["정원"]), [slot]):
+            continue
+
+        class_["강의실배정"] = data.format_room_assignment(changed)
+        return True
 
 
 @data.operation("원장")
 def close_class(user):
-    """6.6.4.5 폐강. 그 반의 "수강중" 수강 등록을 모두 취소 처리한다."""
+    """6.6.4.5 폐강. 그 반의 "수강중" 수강 등록을 모두 취소 처리한다.
+
+    수업 기간이 끝난 반은 수강 등록을 그대로 두고 반 상태만 바꾼다.
+    휴강·보강 기록은 바꾸지 않는다. 폐강된 반의 보강은 열리지 않는 것으로 본다.
+    """
     classes = data.read_classes()
     class_ = _ask_id("폐강할 반 ID를 입력하세요", classes,
                      "반ID", "존재하지 않는 반 ID입니다. 재입력")
@@ -1200,11 +1523,19 @@ def close_class(user):
         _print_error(errors.E_CLASS_ALREADY_CLOSED)
         return
 
+    finished = data.is_class_finished(class_, data.now())
     enrollments = data.read_enrollments()
-    targets = _active_enrollments(enrollments, "반ID", class_["반ID"])
+    targets = [] if finished else _active_enrollments(enrollments, "반ID", class_["반ID"])
     if targets:
         print(f"[W_CLASS_HAS_STUDENTS] 이 반에는 현재 수강중 수강생 {len(targets)}명이 있습니다.")
         print("폐강 시 해당 학생들의 수강 등록은 자동으로 취소 처리됩니다.")
+
+    makeups = _sorted_makeups(_upcoming_makeups(class_))
+    if makeups:
+        print("폐강하는 반에 아직 열리지 않은 보강이 있습니다:")
+        for makeup in makeups:
+            print(f" {makeup['보강ID']} {makeup['보강날짜']} {makeup['보강교시']}교시 "
+                  f"{makeup['강의실ID']}")
 
     title = _class_title(class_, data.read_subjects())
     if not ui.ask_yes_no(f"반 {class_['반ID']}({title})을(를) 폐강"):
@@ -1222,6 +1553,408 @@ def close_class(user):
     if _save({data.CLASSES: classes, data.ENROLLMENTS: enrollments}):
         print(f"[OK_CLASS_CLOSE] 반 {class_['반ID']}이 폐강되었습니다. "
               f"수강중 수강 등록 {len(targets)}건이 함께 취소되었습니다.")
+
+
+# ============================================================
+# 6.6.9 강의실 관리 — 2
+# ============================================================
+
+ROOM_SCREEN = """===== 원장 메뉴 > 강의실 관리 =====
+1. 목록 조회
+2. 상세 조회
+3. 검색
+4. 등록
+5. 수정
+6. 삭제
+0. 이전 메뉴"""
+
+ROOM_SEARCH_SCREEN = """===== 강의실 검색 =====
+1. 이름으로 검색
+2. 수용 인원으로 검색
+0. 이전 메뉴"""
+
+def manage_rooms(user):
+    """6.6.9 강의실 관리 메뉴. 원장 메뉴 10번."""
+    _run_submenu(ROOM_SCREEN, {
+        1: list_rooms,
+        2: show_room,
+        3: search_rooms,
+        4: add_room,
+        5: update_room,
+        6: delete_room,
+    }, user)
+
+
+def _is_room_capacity(capacity):
+    """4.16.1 최대 수용 인원. 선행 0 없는 1~99."""
+    return data.is_valid_capacity(capacity)
+
+
+def _ask_room(label, rooms):
+    """강의실 ID 를 받는다. 형식이 틀리거나 없으면 [E_REF_MISSING] 후 재입력, 빈 입력이면 None."""
+    while True:
+        room_id = ui.ask_target(label)
+        if room_id is None:
+            return None
+        room = _find(rooms, "강의실ID", room_id) if data.is_inner_id(room_id, data.ID_ROOM) else None
+        if room is not None:
+            return room
+        _print_error(errors.E_REF_MISSING, "존재하지 않는 강의실 ID입니다.")
+
+
+def _room_users(room_id, classes):
+    """6.6.9 '강의실을 사용하는 반'. 개설 반 중 배정에 이 강의실이 있는 반 (종료 날짜는 보지 않는다)."""
+    return [c for c in classes
+            if c["반상태"] == "개설" and room_id in _assignment(c).values()]
+
+
+def _room_class_slots(class_, room_id):
+    """반이 이 강의실을 쓰는 요일·교시를 "월 3~4교시, 수 4교시" 꼴로 묶는다."""
+    by_day = {}
+    for (weekday, period), room in _assignment(class_).items():
+        if room == room_id:
+            by_day.setdefault(weekday, []).append(period)
+    parts = []
+    for weekday in data.WEEKDAYS:
+        runs = []
+        for period in sorted(by_day.get(weekday, [])):
+            if runs and runs[-1][1] + 1 == period:
+                runs[-1][1] = period
+            else:
+                runs.append([period, period])
+        for start, end in runs:
+            parts.append(f"{weekday} {start}교시" if start == end else f"{weekday} {start}~{end}교시")
+    return ", ".join(parts)
+
+
+def _makeup_line(makeup, class_of, classes, subjects):
+    """보강 한 건을 "M0003 2026-12-23 5교시 C0001 수학 A반" 꼴로 만든다."""
+    class_id = class_of.get(makeup["휴강ID"], data.EMPTY)
+    class_ = _find(classes, "반ID", class_id)
+    title = data.EMPTY if class_ is None else _class_title(class_, subjects)
+    return f"{makeup['보강ID']} {makeup['보강날짜']} {makeup['보강교시']}교시 {class_id} {title}"
+
+
+def _sorted_makeups(makeups):
+    """보강은 날짜 → 교시 → 보강 ID 순으로 보여 준다. (6.6.9.2)"""
+    return sorted(makeups, key=lambda m: (m["보강날짜"], int(m["보강교시"]), m["보강ID"]))
+
+
+def _class_of(cancellations):
+    return {c["휴강ID"]: c["반ID"] for c in cancellations}
+
+
+def _print_room_rows(rooms, classes):
+    print(" 강의실ID  강의실이름    수용인원  상태      사용반수")
+    for room in rooms:
+        print(f" {room['강의실ID']:<10}{room['강의실이름']:<14}{room['수용인원']:<10}"
+              f"{room['강의실상태']:<10}{len(_room_users(room['강의실ID'], classes))}")
+
+
+def _is_room_name_taken(rooms, name, except_id=None):
+    """4.2.4 강의실 이름 동치(공백 제거·소문자) 비교. 같은 이름의 강의실을 돌려준다."""
+    for room in rooms:
+        if room["강의실ID"] != except_id and _fold(room["강의실이름"]) == _fold(name):
+            return room
+    return None
+
+
+@data.operation("원장")
+def list_rooms(user):
+    """6.6.9.1 목록 조회. 강의실 ID 오름차순."""
+    rooms = _sorted_by(data.read_rooms(), "강의실ID")
+    print()
+    if not rooms:
+        print("등록된 강의실이 없습니다.")
+        return
+    _print_room_rows(rooms, data.read_classes())
+
+
+@data.operation("원장")
+def show_room(user):
+    """6.6.9.2 상세 조회. 사용 반과 예정된 보강을 함께 보여 준다."""
+    room = _ask_room("강의실 ID를 입력하세요", data.read_rooms())
+    if room is None:
+        return
+
+    room_id = room["강의실ID"]
+    classes = data.read_classes()
+    subjects = data.read_subjects()
+    teachers = data.read_teachers()
+    cancellations = data.read_cancellations()
+    class_of = _class_of(cancellations)
+    today = data.now()[:10]
+    open_ids = {c["반ID"] for c in classes if c["반상태"] == "개설"}
+    makeups = [m for m in data.read_makeups()
+               if m["강의실ID"] == room_id and m["보강날짜"] >= today
+               and class_of.get(m["휴강ID"]) in open_ids]
+
+    print()
+    print(f"===== 강의실 상세 ({room_id}) =====")
+    print(f" 강의실ID: {room_id}")
+    print(f" 강의실이름: {room['강의실이름']}")
+    print(f" 수용인원: {room['수용인원']}")
+    print(f" 상태: {room['강의실상태']}")
+    print()
+    print(" 사용 반:")
+    users = _sorted_by(_room_users(room_id, classes), "반ID")
+    if not users:
+        print(" 없음")
+    for class_ in users:
+        print(f" {class_['반ID']} {_class_title(class_, subjects)} "
+              f"{class_['강사ID']} {_teacher_name(teachers, class_['강사ID'])} "
+              f"{_room_class_slots(class_, room_id)} {_term(class_)} 정원 {class_['정원']}")
+    print()
+    print(" 예정된 보강:")
+    if not makeups:
+        print(" 없음")
+    for makeup in _sorted_makeups(makeups):
+        print(f" {_makeup_line(makeup, class_of, classes, subjects)} "
+              f"참여 {len(data.parse_students(makeup['참여학생목록']))}명")
+
+
+@data.operation("원장")
+def search_rooms(user):
+    """6.6.9.3 강의실 검색. 이름 또는 필요한 최소 수용 인원으로 찾는다."""
+    while True:
+        print()
+        print(ROOM_SEARCH_SCREEN)
+        choice = ui.ask_menu_choice([1, 2, 0])
+        if choice is None:
+            continue
+        if choice == 0:
+            return
+
+        rooms = _sorted_by(data.read_rooms(), "강의실ID")
+        if choice == 1:
+            query = ui.ask_target("검색할 강의실 이름을 입력하세요")
+            if query is None:
+                continue
+            found = [r for r in rooms if _fold(query) in _fold(r["강의실이름"])]
+        else:
+            query = _ask_search_capacity()
+            if query is None:
+                continue
+            found = [r for r in rooms if int(r["수용인원"]) >= int(query)]
+
+        print()
+        if not found:
+            print("검색 조건에 맞는 강의실이 없습니다.")
+            continue
+        _print_room_rows(found, data.read_classes())
+
+
+def _ask_search_capacity():
+    """필요한 최소 수용 인원. 형식이 틀리면 재입력, 빈 입력이면 None."""
+    while True:
+        value = ui.ask_target("필요한 최소 수용 인원을 입력하세요")
+        if value is None or _is_room_capacity(value):
+            return value
+        _print_error(errors.E_FILE_FORMAT, "수용 인원 형식이 올바르지 않습니다.")
+
+
+def _ask_room_name(rooms, except_id=None, required=True):
+    """강의실 이름. 형식(4.2.4)과 이름 동치를 즉시 검사한다. required=False 면 빈 입력에 None."""
+    while True:
+        if required:
+            name = ui.ask_required("강의실 이름")
+        else:
+            name = _ask_optional("새 강의실 이름")
+            if name is None:
+                return None
+        if not data.is_room_name(name):
+            _print_error(errors.E_FILE_FORMAT, "강의실 이름 형식이 올바르지 않습니다.")
+            continue
+        same = _is_room_name_taken(rooms, name, except_id)
+        if same is not None:
+            _print_error("E_ROOM_NAME_DUPLICATE",
+                         f"같은 이름의 강의실이 이미 있습니다: {same['강의실ID']} {same['강의실이름']}")
+            continue
+        return name
+
+
+def _ask_optional(label):
+    """빈 입력이면 None(기존 값 유지). /cancel 이면 ui.InputCancelled."""
+    text = input(f"{label}: ").strip(" ")
+    if text == "/cancel":
+        raise ui.InputCancelled()
+    return text or None
+
+
+@data.operation("원장")
+def add_room(user):
+    """6.6.9.4 등록. 새 강의실의 상태는 '사용'이다."""
+    if not data.can_issue_id(data.ID_ROOM, 1):
+        _print_error(errors.E_SAVE, "rooms.txt: ID 번호가 9999에 도달하여 등록할 수 없습니다.")
+        return
+
+    rooms = data.read_rooms()
+    try:
+        name = _ask_room_name(rooms)
+        capacity = _ask_valid("최대 수용 인원", _is_room_capacity, "최대 수용 인원")
+    except ui.InputCancelled:
+        return
+
+    room_id = data.next_id(data.ID_ROOM)
+    if not ui.ask_yes_no(f"강의실 {name}({room_id})을(를) 등록"):
+        return
+
+    rooms.append({"강의실ID": room_id, "강의실이름": name, "수용인원": capacity, "강의실상태": "사용"})
+    if _save_one(data.write_rooms, rooms):
+        print(f"[OK_ROOM_ADD] 강의실 {room_id}({name})이 등록되었습니다.")
+
+
+@data.operation("원장")
+def update_room(user):
+    """6.6.9.5 수정. 이름·최대 수용 인원·상태를 바꾼다. 강의실 ID 는 바꾸지 않는다."""
+    rooms = data.read_rooms()
+    room = _ask_room("수정할 강의실 ID를 입력하세요", rooms)
+    if room is None:
+        return
+
+    while True:
+        print()
+        print(f"===== 강의실 수정 ({room['강의실ID']} {room['강의실이름']}) =====")
+        print("1. 강의실 이름")
+        print("2. 최대 수용 인원")
+        print("3. 강의실 상태 (사용 <-> 사용중지)")
+        print("0. 이전 메뉴")
+        choice = ui.ask_menu_choice([1, 2, 3, 0])
+        if choice is None:
+            continue
+        if choice == 0:
+            return
+
+        try:
+            if choice == 1:
+                changed = _change_room_name(room, rooms)
+            elif choice == 2:
+                changed = _change_room_capacity(room)
+            else:
+                changed = _change_room_status(room)
+        except ui.InputCancelled:
+            return
+
+        if changed is None:
+            continue
+        if changed and _save_one(data.write_rooms, rooms):
+            print(f"[OK_ROOM_UPDATE] 강의실 {room['강의실ID']}의 정보가 수정되었습니다.")
+        return
+
+
+def _room_current_usage(room_id):
+    """4.16.2 현행 사용 (반 리스트, 보강 리스트)와 표시에 필요한 자료."""
+    classes = data.read_classes()
+    cancellations = data.read_cancellations()
+    users, makeups = data.get_room_current_usage(room_id, data.now()[:10], classes,
+                                                 cancellations, data.read_makeups())
+    return users, makeups, classes, _class_of(cancellations), data.read_subjects()
+
+
+def _change_room_name(room, rooms):
+    """이름. 빈 입력이면 None(필드 선택 메뉴로), 바꾸면 True."""
+    print(f"현재 강의실 이름: {room['강의실이름']}")
+    name = _ask_room_name(rooms, except_id=room["강의실ID"], required=False)
+    if name is None:
+        return None
+    room["강의실이름"] = name
+    return True
+
+
+def _change_room_capacity(room):
+    """최대 수용 인원. 줄일 때는 현행 사용 반의 정원·보강 참여 인원 이상이어야 한다."""
+    print(f"현재 최대 수용 인원: {room['수용인원']}")
+    while True:
+        capacity = _ask_optional("새 최대 수용 인원")
+        if capacity is None:
+            return None
+        if not _is_room_capacity(capacity):
+            _print_error(errors.E_FILE_FORMAT, "최대 수용 인원 형식이 올바르지 않습니다.")
+            continue
+        if int(capacity) < int(room["수용인원"]) and _print_capacity_under(room, int(capacity)):
+            continue
+        break
+
+    if not ui.ask_yes_no(f"강의실 {room['강의실ID']}({room['강의실이름']})의 최대 수용 인원을(를) "
+                         f"{room['수용인원']}에서 {capacity}(으)로 변경"):
+        return False
+    room["수용인원"] = capacity
+    return True
+
+
+def _print_capacity_under(room, capacity):
+    """수용 인원보다 큰 현행 사용 반·보강이 있으면 [E_ROOM_CAPACITY_UNDER] 를 출력하고 True."""
+    users, makeups, classes, class_of, subjects = _room_current_usage(room["강의실ID"])
+    over_classes = [c for c in _sorted_by(users, "반ID") if int(c["정원"]) > capacity]
+    over_makeups = [m for m in _sorted_makeups(makeups)
+                    if len(data.parse_students(m["참여학생목록"])) > capacity]
+    if not over_classes and not over_makeups:
+        return False
+    _print_error("E_ROOM_CAPACITY_UNDER",
+                 f"새 수용 인원({capacity}명)이 이 강의실을 사용하는 다음 반·보강보다 작습니다:")
+    for class_ in over_classes:
+        print(f" {class_['반ID']} {_class_title(class_, subjects)} 정원 {class_['정원']}")
+    for makeup in over_makeups:
+        print(f" {_makeup_line(makeup, class_of, classes, subjects)} "
+              f"참여 {len(data.parse_students(makeup['참여학생목록']))}명")
+    print("반 관리에서 해당 반의 정원을 먼저 줄인 뒤 다시 시도하세요.")
+    return True
+
+
+def _change_room_status(room):
+    """상태. 사용 → 사용중지는 현행 사용이 없을 때만, 사용중지 → 사용은 언제나 가능하다."""
+    old = room["강의실상태"]
+    new = "사용중지" if old == "사용" else "사용"
+    print(f"현재 강의실 상태: {old}")
+    if new == "사용중지":
+        users, makeups, classes, class_of, subjects = _room_current_usage(room["강의실ID"])
+        if users or makeups:
+            _print_error("E_ROOM_HAS_SCHEDULE",
+                         "이 강의실은 다음 반·보강에서 사용 예정이어서 사용중지할 수 없습니다:")
+            for class_ in _sorted_by(users, "반ID"):
+                print(f" {class_['반ID']} {_class_title(class_, subjects)} "
+                      f"{_room_class_slots(class_, room['강의실ID'])} {_term(class_)}")
+            for makeup in _sorted_makeups(makeups):
+                print(f" {_makeup_line(makeup, class_of, classes, subjects)} 보강")
+            return False
+
+    if not ui.ask_yes_no(f"강의실 {room['강의실ID']}({room['강의실이름']})의 강의실 상태을(를) "
+                         f"{old}에서 {new}(으)로 변경"):
+        return False
+    room["강의실상태"] = new
+    return True
+
+
+@data.operation("원장")
+def delete_room(user):
+    """6.6.9.6 삭제. 반·보강 기록이 하나라도 참조하면 (폐강·지난 기록 포함) 삭제하지 않는다."""
+    rooms = data.read_rooms()
+    room = _ask_room("삭제할 강의실 ID를 입력하세요", rooms)
+    if room is None:
+        return
+
+    room_id = room["강의실ID"]
+    classes = data.read_classes()
+    subjects = data.read_subjects()
+    class_refs = [c for c in _sorted_by(classes, "반ID") if room_id in _assignment(c).values()]
+    makeup_refs = [m for m in data.read_makeups() if m["강의실ID"] == room_id]
+    if class_refs or makeup_refs:
+        class_of = _class_of(data.read_cancellations())
+        _print_error("E_ROOM_IN_USE", "이 강의실을 참조하는 반 또는 보강 기록이 있어 삭제할 수 없습니다.")
+        for class_ in class_refs:
+            print(f" {class_['반ID']} {_class_title(class_, subjects)} {class_['반상태']}")
+        for makeup in _sorted_makeups(makeup_refs):
+            print(f" {_makeup_line(makeup, class_of, classes, subjects)} 보강")
+        if room["강의실상태"] == "사용":
+            print("더 이상 사용하지 않는 강의실은 강의실 수정 메뉴에서 상태를 '사용중지'로 변경하세요.")
+        return
+
+    if not ui.ask_yes_no(f"강의실 {room_id}({room['강의실이름']})을(를) 삭제"):
+        return
+
+    rooms = [r for r in rooms if r["강의실ID"] != room_id]
+    if _save_one(data.write_rooms, rooms):
+        print(f"[OK_ROOM_DELETE] 강의실 {room_id}이 삭제되었습니다.")
 
 
 # ---- 5번 통합 보완: 6.6.6 검사 화면 / 6.6.8 비밀번호 관리 ----
